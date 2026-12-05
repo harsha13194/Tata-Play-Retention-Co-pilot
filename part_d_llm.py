@@ -1,194 +1,377 @@
+"""Part D (Tasks 1-4): LLM client demos, ticket classification, Pydantic extraction, and Policy RAG."""
 
-import json, os, re, sqlite3, time
+import json
 from pathlib import Path
+import re
 from typing import Literal, Optional
-import chromadb, joblib, mock_llm, numpy as np, pandas as pd, requests
+
+import chromadb
 from chromadb.utils import embedding_functions
 from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.output_parsers import PydanticOutputParser, StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
+import pandas as pd
 from pydantic import BaseModel, Field, ValidationError
-from part_b_churn import FEATURE_COLUMNS, build_feature_table
+
+import mock_llm
+from llm_client import call_langchain, call_llm, get_stats, reset_stats
 
 ROOT = Path(__file__).resolve().parent
-DATA_DIR, RAW_DIR, POL_DIR = ROOT / "data", ROOT / "data" / "raw", ROOT / "data" / "policies"
-DB_PATH, MODEL_PATH = DATA_DIR / "tataplay.db", ROOT / "models" / "churn_model.joblib"
-VALID_LABELS, _stats = {"billing", "signal", "plan_change", "cancellation"}, {"rate_limits": 0, "last_finish_reason": None}
-def call_llm(messages, temperature=0.0, max_tokens=300, url=None, api_key=None):
-    """Call mock_llm (or OpenRouter when LLM_MODE=live) with exponential backoff on 429."""
-    live = os.environ.get("LLM_MODE", "mock").strip().lower() == "live"
-    post_fn = requests.post if live else mock_llm.post
-    target_url = url or os.environ.get("LLM_URL", mock_llm.URL)
-    token = api_key if api_key is not None else os.environ.get("OPENROUTER_API_KEY", "" if live else "mock-key")
-    headers = {"Authorization": f"Bearer {token}" if token else "", "Content-Type": "application/json"}
-    payload = {"model": "openai/gpt-4o-mini", "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
-    for attempt in range(4):
-        resp = post_fn(target_url, headers=headers, json=payload, timeout=30)
-        if resp.status_code == 200:
-            choice = resp.json()["choices"][0]
-            _stats["last_finish_reason"] = choice.get("finish_reason")
-            if _stats["last_finish_reason"] == "length":
-                print("  [note] response truncated (finish_reason='length')")
-            return choice["message"]["content"]
-        if resp.status_code == 429:
-            _stats["rate_limits"] += 1
-            if attempt < 3:
-                time.sleep(0.05 * (2 ** attempt))
-                continue
-        raise RuntimeError(f"{resp.status_code}: {resp.json()['error']['message']}")
-def call_langchain(prompt_value, temperature=0.0, max_tokens=300):
-    roles = {"system": "system", "human": "user", "ai": "assistant"}
-    msgs = prompt_value.to_messages() if hasattr(prompt_value, "to_messages") else prompt_value
-    return call_llm([{"role": roles.get(m.type, m.type), "content": m.content} for m in msgs], temperature, max_tokens)
+RAW_DIR = ROOT / "data" / "raw"
+POL_DIR = ROOT / "data" / "policies"
+OUT_DIR = ROOT / "outputs"
+VALID_LABELS = {"billing", "signal", "plan_change", "cancellation"}
+
+
 class TicketRecord(BaseModel):
+    """Validated schema for extracted support ticket fields."""
+
     subscriber_id: Optional[str] = None
     category: Literal["billing", "signal", "plan_change", "cancellation", "other"]
     urgency: int = Field(ge=1, le=5)
     wants_refund: bool
-class RetentionBrief(BaseModel):
-    subscriber_id: str
-    risk_band: Literal["High", "Medium", "Low"]
-    recommended_action: str
-    policy_source: str
+
+
 def parse_with_retry(convo, parser, validator=None):
+    """Call the LLM and parse output with Pydantic, retrying up to 2 times on error."""
     first_err = None
     for attempt in range(1, 4):
         raw = call_langchain(convo)
         try:
             parsed = parser.parse(raw)
-            if validator: validator(parsed)
+            if validator is not None:
+                validator(parsed)
             return parsed, attempt, first_err
         except (OutputParserException, ValidationError, ValueError) as exc:
-            if attempt == 1: first_err = "schema" if raw.lstrip().startswith("{") else "json"
-            convo.extend([AIMessage(content=raw), HumanMessage(content=f"VALIDATION ERROR: {exc}")])
+            if attempt == 1:
+                try:
+                    json.loads(raw)
+                    first_err = "schema"
+                except json.JSONDecodeError:
+                    first_err = "json"
+            convo.append(AIMessage(content=raw))
+            convo.append(HumanMessage(content=f"VALIDATION ERROR: {exc}"))
     return None, 3, first_err
 
+
+def chunk_text(text, size=400, overlap=60):
+    """Split text into overlapping character chunks."""
+    step = size - overlap
+    chunks = []
+    start = 0
+    while start + overlap < len(text):
+        chunks.append(text[start : start + size])
+        start += step
+    return chunks
+
+
 def build_policy_collection(size=400, overlap=60, name="policies"):
+    """Load policy text files, chunk them, and store embeddings in Chroma with cosine distance."""
     client = chromadb.Client()
-    if name in [c.name for c in client.list_collections()]: client.delete_collection(name)
-    col = client.create_collection(name=name, embedding_function=embedding_functions.ONNXMiniLM_L6_V2(), metadata={"hnsw:space": "cosine"})
+    if name in [c.name for c in client.list_collections()]:
+        client.delete_collection(name)
+
+    ef = embedding_functions.ONNXMiniLM_L6_V2()
+    collection = client.create_collection(
+        name=name,
+        embedding_function=ef,
+        metadata={"hnsw:space": "cosine"},
+    )
+
     ids, docs, metas = [], [], []
+    per_file = {}
     for path in sorted(POL_DIR.glob("*.txt")):
-        text, start, idx = path.read_text(encoding="utf-8").strip(), 0, 0
-        while start + overlap < len(text):
+        text = path.read_text(encoding="utf-8").strip()
+        chunks = chunk_text(text, size=size, overlap=overlap)
+        per_file[path.name] = len(chunks)
+        for idx, chunk in enumerate(chunks):
             ids.append(f"{path.name}::{idx}")
-            docs.append(text[start : start + size])
+            docs.append(chunk)
             metas.append({"source": path.name, "chunk": idx})
-            start += size - overlap
-            idx += 1
-    col.add(ids=ids, documents=docs, metadatas=metas)
-    return col, len(docs)
-def retrieve_policy(col, query, k=3):
-    res = col.query(query_texts=[query], n_results=k)
-    return [{"source": m["source"], "similarity": float(1.0 - d), "text": t} for t, m, d in zip(res["documents"][0], res["metadatas"][0], res["distances"][0])]
+
+    collection.add(ids=ids, documents=docs, metadatas=metas)
+    return collection, len(docs), per_file
+
+
+def retrieve_policy(collection, query, k=3):
+    """Retrieve the top-k matching policy chunks with cosine similarity (1 - distance)."""
+    res = collection.query(query_texts=[query], n_results=k)
+    results = []
+    for doc, meta, dist in zip(res["documents"][0], res["metadatas"][0], res["distances"][0]):
+        results.append({
+            "source": meta["source"],
+            "similarity": float(1.0 - dist),
+            "text": doc,
+        })
+    return results
+
+
 def demo_client():
-    def catch(msgs, **kw):
+    """Task 1: Verify 400/401/404 handling, max_tokens truncation, memory, and 429 retries."""
+    errors = {}
+    for code, msgs, kw in [
+        ("400", [], {}),
+        ("401", [{"role": "user", "content": "Hi"}], {"api_key": ""}),
+        ("404", [{"role": "user", "content": "Hi"}], {"url": "https://example.com/bad"}),
+    ]:
         mock_llm.reset()
-        try: call_llm(msgs, **kw)
-        except RuntimeError as exc: return str(exc)
-    print(f"LLM error handling: 400 -> {catch([])}, 401 -> {catch([{'role': 'user', 'content': 'Hi'}], api_key='')}, 404 -> {catch([{'role': 'user', 'content': 'Hi'}], url='https://example.com/bad')}")
+        try:
+            call_llm(msgs, **kw)
+        except RuntimeError as exc:
+            errors[code] = str(exc)
+    print(f"LLM error handling: 400 -> {errors['400']}, 401 -> {errors['401']}, 404 -> {errors['404']}")
+
     mock_llm.reset()
-    call_llm([{"role": "user", "content": "Tell me what you can do."}], max_tokens=3)
-    assert _stats["last_finish_reason"] == "length"
+    reset_stats()
+    short_reply = call_llm([{"role": "user", "content": "Tell me what you can do."}], max_tokens=3)
+    assert get_stats()["last_finish_reason"] == "length"
+    print(f"Truncation check (max_tokens=3): {short_reply!r} (finish_reason='length')")
+
     mock_llm.reset()
-    assert call_llm([{"role": "user", "content": "What is my name?"}]) == "I do not know your name."
-    assert "Asha" in call_llm([{"role": "user", "content": "My name is Asha."}, {"role": "assistant", "content": "Hi."}, {"role": "user", "content": "What is my name?"}])
+    no_mem = call_llm([{"role": "user", "content": "What is my name?"}])
+    with_mem = call_llm([
+        {"role": "user", "content": "My name is Asha."},
+        {"role": "assistant", "content": "Nice to meet you, Asha."},
+        {"role": "user", "content": "What is my name?"},
+    ])
+    assert no_mem == "I do not know your name." and "Asha" in with_mem
+    print(f"Memory check: alone={no_mem!r} | with_history={with_mem!r}")
+
     mock_llm.reset()
-    _stats["rate_limits"] = 0
-    for i in range(30): call_llm([{"role": "user", "content": f"ping {i}"}])
-    assert _stats["rate_limits"] == 3 and mock_llm._state["calls"] == 33
+    reset_stats()
+    for i in range(30):
+        call_llm([{"role": "user", "content": f"ping {i}"}])
+    assert get_stats()["rate_limits"] == 3 and mock_llm._state["calls"] == 33
+    print(f"Rate-limit loop: recovered=3, total_post_calls={mock_llm._state['calls']}")
+
+
 def classify_tickets():
-    readable = pd.read_csv(RAW_DIR / "tickets.csv")
-    readable = readable[readable["text"].str.strip() != "..."].copy()
-    ex = pd.read_csv(RAW_DIR / "few_shot_examples.csv")
-    weak = "TICKET CLASSIFIER. Classify the ticket."
-    zero = "TICKET CLASSIFIER. Classify into one of: billing, signal, plan_change, cancellation. Respond with only the label and do not create new labels."
-    few = zero + "\n\n" + "\n".join(f"Ticket: {r['text']}\nLabel: {r['label']}" for _, r in ex.iterrows())
+    """Task 2: Compare weak, strong zero-shot, and 13-shot classification prompts."""
+    print("\n== Task 2: Ticket Classification ==")
+    tickets = pd.read_csv(RAW_DIR / "tickets.csv")
+    readable = tickets[tickets["text"].str.strip() != "..."].copy()
+    examples = pd.read_csv(RAW_DIR / "few_shot_examples.csv")
+
+    weak_sys = "TICKET CLASSIFIER. Classify the ticket."
+    zero_sys = (
+        "TICKET CLASSIFIER. You are a Tata Play customer support triage assistant. "
+        "Classify the ticket into exactly one of: billing, signal, plan_change, cancellation. "
+        "Respond with only the label and do not create new labels."
+    )
+    example_block = "\n".join(f"Ticket: {r['text']}\nLabel: {r['label']}" for _, r in examples.iterrows())
+    few_sys = f"{zero_sys}\n\n{example_block}"
+
     preds = {}
-    for name, sys_prompt in [("weak", weak), ("zero_shot", zero), ("few_shot", few)]:
+    for name, sys_prompt in [("weak", weak_sys), ("zero_shot", zero_sys), ("few_shot", few_sys)]:
         mock_llm.reset()
-        _stats["rate_limits"] = 0
-        chain = ChatPromptTemplate.from_messages([SystemMessage(content=sys_prompt), ("human", "{ticket_text}")]) | call_langchain | StrOutputParser()
+        reset_stats()
+        prompt = ChatPromptTemplate.from_messages([
+            SystemMessage(content=sys_prompt),
+            ("human", "{ticket_text}"),
+        ])
+        chain = prompt | call_langchain | StrOutputParser()
         preds[name] = [chain.invoke({"ticket_text": t}).strip() for t in readable["text"]]
-        acc = sum(p == t for p, t in zip(preds[name], readable["true_category"])) / len(readable) * 100
-        print(f"  classify[{name:9s}]: valid={sum(p in VALID_LABELS for p in preds[name])}/146, acc={acc:.2f}%, 429s={_stats['rate_limits']}")
-    pd.DataFrame({"ticket_id": readable["ticket_id"], "true_category": readable["true_category"], "zero_shot": preds["zero_shot"], "few_shot": preds["few_shot"]}).to_csv(DATA_DIR / "ticket_classification.csv", index=False)
+        valid_cnt = sum(p in VALID_LABELS for p in preds[name])
+        correct_cnt = sum(p == t for p, t in zip(preds[name], readable["true_category"]))
+        acc = correct_cnt / len(readable) * 100
+        print(f"  {name:9s}: valid={valid_cnt}/146, correct={correct_cnt}/146 ({acc:.2f}%), 429s={get_stats()['rate_limits']}")
+
+    out_df = pd.DataFrame({
+        "ticket_id": readable["ticket_id"],
+        "true_category": readable["true_category"],
+        "zero_shot": preds["zero_shot"],
+        "few_shot": preds["few_shot"],
+    })
+    out_df.to_csv(OUT_DIR / "ticket_classification.csv", index=False)
     print(f"ticket {readable.iloc[0]['ticket_id']} -> category: {preds['few_shot'][0]}")
+
+    missed = readable[out_df["few_shot"].values != readable["true_category"].values].copy()
+    missed["pred"] = out_df.loc[out_df["few_shot"] != out_df["true_category"], "few_shot"].values
+    for _, row in missed.iterrows():
+        print(f"  missed {row['ticket_id']} ({row['true_category']} -> {row['pred']}): {row['text']}")
+
+
 def extract_tickets():
-    print("  pydantic coercion urgency='3' ->", TicketRecord(category="billing", urgency="3", wants_refund=True).urgency)
-    for bad in [{"category": "billing", "urgency": 9, "wants_refund": False}, {"category": "refund", "urgency": 2, "wants_refund": True}]:
-        try: TicketRecord(**bad)
-        except ValidationError as exc: print("  pydantic error:", exc.errors()[0]["loc"], exc.errors()[0]["type"])
+    """Task 3: Run Pydantic extraction with retry and manual_review fallback."""
+    print("\n== Task 3: Structured Pydantic Extraction ==")
+    coerced = TicketRecord(subscriber_id="TP00001", category="billing", urgency="3", wants_refund=True)
+    print(f"  pydantic coercion urgency='3' -> {coerced.urgency!r} ({type(coerced.urgency).__name__})")
+    for bad in [
+        {"category": "billing", "urgency": 9, "wants_refund": False},
+        {"category": "refund", "urgency": 2, "wants_refund": True},
+    ]:
+        try:
+            TicketRecord(**bad)
+        except ValidationError as exc:
+            err = exc.errors()[0]
+            print(f"  pydantic error: field={err['loc']}, type={err['type']}")
+
     parser = PydanticOutputParser(pydantic_object=TicketRecord)
-    prompt = ChatPromptTemplate.from_messages([("system", "TICKET EXTRACTOR. Extract fields.\n{format_instructions}"), ("human", "{ticket_text}")]).partial(format_instructions=parser.get_format_instructions())
+    prompt = ChatPromptTemplate.from_messages([
+        ("system", "TICKET EXTRACTOR. Extract ticket fields.\n{format_instructions}"),
+        ("human", "{ticket_text}"),
+    ]).partial(format_instructions=parser.get_format_instructions())
+
+    tickets = pd.read_csv(RAW_DIR / "tickets.csv")
     mock_llm.reset()
-    _stats["rate_limits"] = 0
-    c, sample = {"a1": 0, "retry": 0, "manual": 0, "json": 0, "schema": 0, "refund": 0, "null": 0}, None
-    with open(DATA_DIR / "ticket_extractions.jsonl", "w", encoding="utf-8") as fout:
-        for _, row in pd.read_csv(RAW_DIR / "tickets.csv").iterrows():
-            rec, attempts, ferr = parse_with_retry(list(prompt.invoke({"ticket_text": row["text"]}).to_messages()), parser)
-            if ferr: c[ferr] += 1
-            c["a1" if rec and attempts == 1 else ("retry" if rec else "manual")] += 1
-            if rec:
-                c["refund"] += int(rec.wants_refund)
-                c["null"] += int(rec.subscriber_id is None)
-                sample = sample or rec.model_dump_json()
-            status, rec_json = ("valid", rec.model_dump_json()) if rec else ("manual_review", "null")
-            fout.write(f'{{"ticket_id": {json.dumps(row["ticket_id"])}, "status": {json.dumps(status)}, "attempts": {attempts}, "record": {rec_json}}}\n')
-    print(f"extraction -> {sample}  (valid={c['a1']}+{c['retry']}, manual={c['manual']}, fail=json:{c['json']}/schema:{c['schema']}, refund={c['refund']}, null_id={c['null']}, 429s={_stats['rate_limits']})")
+    reset_stats()
+
+    a1_valid = 0
+    retry_valid = 0
+    manual_review = 0
+    json_fails = 0
+    schema_fails = 0
+    wants_refund_cnt = 0
+    null_id_cnt = 0
+    sample_json = None
+
+    with open(OUT_DIR / "ticket_extractions.jsonl", "w", encoding="utf-8") as fout:
+        for _, row in tickets.iterrows():
+            convo = list(prompt.invoke({"ticket_text": row["text"]}).to_messages())
+            rec, attempts, first_err = parse_with_retry(convo, parser)
+
+            if first_err == "json":
+                json_fails += 1
+            elif first_err == "schema":
+                schema_fails += 1
+
+            if rec is not None:
+                if attempts == 1:
+                    a1_valid += 1
+                else:
+                    retry_valid += 1
+                wants_refund_cnt += int(rec.wants_refund)
+                null_id_cnt += int(rec.subscriber_id is None)
+                status = "valid"
+                rec_json = rec.model_dump_json()
+                if sample_json is None:
+                    sample_json = rec_json
+            else:
+                manual_review += 1
+                status = "manual_review"
+                rec_json = "null"
+
+            line = (
+                f'{{"ticket_id": {json.dumps(row["ticket_id"])}, "status": {json.dumps(status)}, '
+                f'"attempts": {attempts}, "record": {rec_json}}}\n'
+            )
+            fout.write(line)
+
+    print(
+        f"extraction -> {sample_json}  (valid={a1_valid}+{retry_valid}, manual={manual_review}, "
+        f"fail=json:{json_fails}/schema:{schema_fails}, refund={wants_refund_cnt}, "
+        f"null_id={null_id_cnt}, 429s={get_stats()['rate_limits']})"
+    )
+
+
 def rag_assistant():
+    """Task 4: Chunk policy docs, evaluate Chroma retrieval, calibrate threshold, and compare sizes."""
+    print("\n== Task 4: Policy RAG Evaluation ==")
     eval_df = pd.read_csv(RAW_DIR / "policy_eval.csv").fillna("")
-    pol_words = {p.name: set(re.findall(r"[a-z]+", p.read_text(encoding="utf-8").lower())) - mock_llm.STOP for p in sorted(POL_DIR.glob("*.txt"))}
-    col, n400 = build_policy_collection(400, 60, "policies_400_60")
-    cache = [(retrieve_policy(col, r["question"], 3), r["expected_file"]) for _, r in eval_df.iterrows()]
-    ans_sims = [ch[0]["similarity"] for ch, exp in cache if exp]
-    unans_sims = [ch[0]["similarity"] for ch, exp in cache if not exp]
-    kw_hits = sum(max(pol_words, key=lambda f: len((set(re.findall(r"[a-z]+", r["question"].lower())) - mock_llm.STOP) & pol_words[f])) == r["expected_file"] for _, r in eval_df[eval_df["expected_file"] != ""].iterrows())
-    thresh = round((min(ans_sims) + max(unans_sims)) / 2, 3)
+    pol_words = {
+        p.name: set(re.findall(r"[a-z]+", p.read_text(encoding="utf-8").lower())) - mock_llm.STOP
+        for p in sorted(POL_DIR.glob("*.txt"))
+    }
 
-    def ask(collection, question, cutoff, grounded=True):
-        chunks = retrieve_policy(collection, question, 3)
+    col, n400, per_file_400 = build_policy_collection(400, 60, "policies_400_60")
+    print(f"Chunks (400/60): total={n400}, per_file={per_file_400}")
+
+    ans_sims, unans_sims, cache = [], [], []
+    top1_hits = 0
+    top3_hits = 0
+    kw_hits = 0
+
+    for _, row in eval_df.iterrows():
+        q = row["question"]
+        exp = row["expected_file"]
+        chunks = retrieve_policy(col, q, k=3)
+        hit3 = exp in [c["source"] for c in chunks] if exp else False
+        cache.append((chunks[0]["source"], chunks[0]["similarity"], hit3))
+
+        if exp:
+            ans_sims.append(chunks[0]["similarity"])
+            top1_hits += int(chunks[0]["source"] == exp)
+            top3_hits += int(hit3)
+            q_words = set(re.findall(r"[a-z]+", q.lower())) - mock_llm.STOP
+            best_kw = max(sorted(pol_words), key=lambda f: len(q_words & pol_words[f]))
+            kw_hits += int(best_kw == exp)
+        else:
+            unans_sims.append(chunks[0]["similarity"])
+
+    thresh = round((min(ans_sims) + max(unans_sims)) / 2, 3)
+    print(f"Retrieval: top1={top1_hits}/12, top3={top3_hits}/12, kw_baseline={kw_hits}/12")
+    print(f"Answerable sim: {min(ans_sims):.3f}..{max(ans_sims):.3f} (mean={sum(ans_sims)/len(ans_sims):.3f})")
+    print(f"Unanswerable sims: {[round(s, 3) for s in unans_sims]} | threshold={thresh:.3f}")
+
+    def answer_question(collection, question, cutoff, grounded=True):
+        chunks = retrieve_policy(collection, question, k=3)
         if grounded and chunks[0]["similarity"] < cutoff:
-            return "I don't have enough information to answer that."
-        ctx = "\n\n".join(f"[{ch['source']}]\n{ch['text']}" for ch in chunks)
-        sys_msg = "POLICY ASSISTANT. Answer using only the context below." if grounded else "POLICY ASSISTANT. Answer the question."
-        return call_llm([{"role": "system", "content": sys_msg}, {"role": "user", "content": f"CONTEXT:\n{ctx}\n\nQUESTION:\n{question}"}])
+            return "I don't have enough information to answer that.", []
+        ctx = "\n\n".join(f"[{c['source']}]\n{c['text']}" for c in chunks)
+        user_msg = f"CONTEXT:\n{ctx}\n\nQUESTION:\n{question}"
+        if grounded:
+            sys_msg = (
+                "POLICY ASSISTANT. Answer the question using only the context below. "
+                "Say you do not have enough information otherwise."
+            )
+        else:
+            sys_msg = "POLICY ASSISTANT. Answer the question."
+        reply = call_llm([{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}])
+        return reply, [c["source"] for c in chunks]
 
     mock_llm.reset()
-    rows = [{"question": r["question"], "expected_file": r["expected_file"], "top1_source": cache[i][0][0]["source"], "top1_similarity": round(cache[i][0][0]["similarity"], 4), "hit_at_3": (r["expected_file"] in [ch["source"] for ch in cache[i][0]]) if r["expected_file"] else False, "grounded_answer": ask(col, r["question"], thresh, True), "ungrounded_answer": ask(col, r["question"], thresh, False)} for i, r in eval_df.iterrows()]
-    pd.DataFrame(rows).to_csv(DATA_DIR / "rag_eval.csv", index=False)
+    rows = []
+    grounded_facts = 0
+    fallbacks = 0
+    for i, row in eval_df.iterrows():
+        q = row["question"]
+        exp = row["expected_file"]
+        fact = row["expected_fact"]
+        s1, sim1, h3 = cache[i]
+        g_ans, _ = answer_question(col, q, thresh, grounded=True)
+        u_ans, _ = answer_question(col, q, thresh, grounded=False)
+
+        if exp and fact.lower() in g_ans.lower():
+            grounded_facts += 1
+        if not exp and g_ans == "I don't have enough information to answer that.":
+            fallbacks += 1
+
+        rows.append({
+            "question": q,
+            "expected_file": exp,
+            "top1_source": s1,
+            "top1_similarity": round(sim1, 4),
+            "hit_at_3": h3,
+            "grounded_answer": g_ans,
+            "ungrounded_answer": u_ans,
+        })
+
+    pd.DataFrame(rows).to_csv(OUT_DIR / "rag_eval.csv", index=False)
     print(f"policy matched: {rows[0]['top1_source']}  answer: {rows[0]['grounded_answer']}")
-    col200, n200 = build_policy_collection(200, 30, "policies_200_30")
+    print(f"Grounded facts={grounded_facts}/12, unanswerable fallbacks={fallbacks}/4")
+
+    col200, n200, _ = build_policy_collection(200, 30, "policies_200_30")
     mock_llm.reset()
     ans_eval = eval_df[eval_df["expected_file"] != ""]
-    top3_200 = sum(any(r["expected_fact"].lower() in ch["text"].lower() for ch in retrieve_policy(col200, r["question"], 3)) for _, r in ans_eval.iterrows())
-    g200 = sum(r["expected_fact"].lower() in ask(col200, r["question"], 0.0, True).lower() for _, r in ans_eval.iterrows())
-    print(f"  rag summary: kw={kw_hits}/12, chunks(400/60)={n400}, thresh={thresh:.3f}, chunks(200/30)={n200}, top3_200={top3_200}/12, grounded_200={g200}/12")
-    return col
-def retention_copilot(col):
-    priority, segments = pd.read_csv(DATA_DIR / "retention_priority.csv"), pd.read_csv(DATA_DIR / "segments.csv").set_index("subscriber_id")
-    model, valid_files, parser = joblib.load(MODEL_PATH), {p.name for p in POL_DIR.glob("*.txt")}, PydanticOutputParser(pydantic_object=RetentionBrief)
-    mock_llm.reset()
-    count = 0
-    with sqlite3.connect(DB_PATH) as conn, open(DATA_DIR / "retention_briefs.jsonl", "w", encoding="utf-8") as fout:
-        for _, row in priority.iterrows():
-            sid, csv_prob = row["subscriber_id"], float(row["churn_probability"])
-            feats = build_feature_table(pd.read_sql_query("SELECT * FROM subscribers WHERE subscriber_id = ?", conn, params=(sid,)), pd.read_sql_query("SELECT * FROM recharges WHERE subscriber_id = ?", conn, params=(sid,))).replace({None: np.nan})
-            assert abs(csv_prob - float(model.predict_proba(feats[FEATURE_COLUMNS])[:, 1][0])) < 1e-4
-            band = "High" if csv_prob >= 0.40 else ("Medium" if csv_prob >= 0.20 else "Low")
-            ten, nf, seg = int(feats["tenure_months"].iloc[0]), int(feats["n_failed_6m"].iloc[0]), str(segments.loc[sid, "segment_name"])
-            ctx = "\n\n".join(f"[{ch['source']}]\n{ch['text']}" for ch in retrieve_policy(col, f"retention offer for a {band} risk subscriber with {ten} months tenure and {nf} failed recharges", 3))
-            convo = [SystemMessage(content=f"RETENTION BRIEF. Reply with one JSON object only and use only the policy context.\n{parser.get_format_instructions()}"), HumanMessage(content=f"FACTS:\nsubscriber_id: {sid}\nrisk_band: {band}\ntenure_months: {ten}\nfailed_recharges_6m: {nf}\nsegment: {seg}\n\nPOLICY CONTEXT:\n{ctx}")]
-            def check_brief(b):
-                if b.subscriber_id != sid or b.risk_band != band or b.policy_source not in valid_files: raise ValueError("Mismatch")
-            obj, _, _ = parse_with_retry(convo, parser, check_brief)
-            assert obj is not None
-            fout.write(json.dumps({"subscriber_id": sid, "churn_probability": round(csv_prob, 6), "risk_band": band, "tenure_months": ten, "failed_recharges_6m": nf, "segment": seg, "brief": json.loads(obj.model_dump_json())}) + "\n")
-            count += 1
-    print(f"final: recommendations generated for {count}/{len(priority)} customers")
-if __name__ == "__main__":
+    top3_200 = sum(
+        any(r["expected_fact"].lower() in c["text"].lower() for c in retrieve_policy(col200, r["question"], 3))
+        for _, r in ans_eval.iterrows()
+    )
+    g200 = sum(
+        r["expected_fact"].lower() in answer_question(col200, r["question"], 0.0, True)[0].lower()
+        for _, r in ans_eval.iterrows()
+    )
+    print(f"Chunk comparison 200/30: chunks={n200}, top3_fact_hits={top3_200}/12, grounded_hits={g200}/12")
+
+
+def main():
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
     demo_client()
     classify_tickets()
     extract_tickets()
-    retention_copilot(rag_assistant())
+    rag_assistant()
+
+
+if __name__ == "__main__":
+    main()

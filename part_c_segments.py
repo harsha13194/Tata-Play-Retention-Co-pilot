@@ -1,3 +1,4 @@
+"""Part C: Customer segmentation, spend modelling under collinearity, and revenue at risk."""
 
 from pathlib import Path
 import numpy as np
@@ -10,16 +11,21 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 ROOT = Path(__file__).resolve().parent
-DATA_DIR = ROOT / "data"
-CLEAN_SUBS = DATA_DIR / "clean" / "subscribers.csv"
-SCORES_PATH = DATA_DIR / "test_scores.csv"
-SEGMENTS_PATH = DATA_DIR / "segments.csv"
-PRIORITY_PATH = DATA_DIR / "retention_priority.csv"
+CLEAN_SUBS = ROOT / "data" / "clean" / "subscribers.csv"
+OUT_DIR = ROOT / "outputs"
+SCORES_PATH = OUT_DIR / "test_scores.csv"
+SEGMENTS_PATH = OUT_DIR / "segments.csv"
+PRIORITY_PATH = OUT_DIR / "retention_priority.csv"
 
 CLUSTER_COLS = ["tenure_months", "hours_watched_per_week", "monthly_recharge_inr"]
 SPEND_COLS = [
-    "monthly_recharge_inr", "tenure_months", "hours_watched_per_week",
-    "hd_hours_per_week", "sports_hours_per_week", "channels_watched", "support_calls_90d",
+    "monthly_recharge_inr",
+    "tenure_months",
+    "hours_watched_per_week",
+    "hd_hours_per_week",
+    "sports_hours_per_week",
+    "channels_watched",
+    "support_calls_90d",
 ]
 VIEWING_COLS = ["hours_watched_per_week", "hd_hours_per_week", "sports_hours_per_week", "channels_watched"]
 
@@ -41,6 +47,7 @@ def assign_segment_names(profiles):
 
 
 def cluster_subscribers(subs):
+    """Run K-Means for K=2..8, profile K=4, verify hand assignment, and save segments.csv."""
     scaler = StandardScaler()
     scaled_features = scaler.fit_transform(subs[CLUSTER_COLS])
 
@@ -78,6 +85,7 @@ def cluster_subscribers(subs):
 
 
 def fit_spend_models(subs):
+    """Check viewing collinearity, fit Linear/Ridge/Lasso spend models, and run stability check."""
     corr = subs[VIEWING_COLS].corr()
     print("\n== Viewing correlation matrix\n" + corr.round(3).to_string())
 
@@ -89,8 +97,18 @@ def fit_spend_models(subs):
 
     alphas = [0.001, 0.01, 0.1, 0.5, 1, 2, 3, 10, 30, 100]
     lr = Pipeline([("scaler", StandardScaler()), ("reg", LinearRegression())]).fit(X_train, y_train)
-    ridge_cv = GridSearchCV(Pipeline([("scaler", StandardScaler()), ("reg", Ridge())]), {"reg__alpha": alphas}, cv=5, scoring="r2").fit(X_train, y_train)
-    lasso_cv = GridSearchCV(Pipeline([("scaler", StandardScaler()), ("reg", Lasso(max_iter=10000))]), {"reg__alpha": alphas}, cv=5, scoring="r2").fit(X_train, y_train)
+    ridge_cv = GridSearchCV(
+        Pipeline([("scaler", StandardScaler()), ("reg", Ridge())]),
+        {"reg__alpha": alphas},
+        cv=5,
+        scoring="r2",
+    ).fit(X_train, y_train)
+    lasso_cv = GridSearchCV(
+        Pipeline([("scaler", StandardScaler()), ("reg", Lasso(max_iter=10000))]),
+        {"reg__alpha": alphas},
+        cv=5,
+        scoring="r2",
+    ).fit(X_train, y_train)
 
     for label, model, extra in [
         ("Linear", lr, ""),
@@ -98,7 +116,11 @@ def fit_spend_models(subs):
         ("Lasso ", lasso_cv.best_estimator_, f"alpha={lasso_cv.best_params_['reg__alpha']} cv_R2={lasso_cv.best_score_:.5f} "),
     ]:
         preds = model.predict(X_test)
-        print(f"  {label}: {extra}test_R2={r2_score(y_test, preds):.5f}, MAE={mean_absolute_error(y_test, preds):.2f}, RMSE={root_mean_squared_error(y_test, preds):.2f}")
+        print(
+            f"  {label}: {extra}test_R2={r2_score(y_test, preds):.5f}, "
+            f"MAE={mean_absolute_error(y_test, preds):.2f}, "
+            f"RMSE={root_mean_squared_error(y_test, preds):.2f}"
+        )
 
     lasso_coefs = pd.Series(lasso_cv.best_estimator_.named_steps["reg"].coef_, index=SPEND_COLS)
     print("Lasso zeroed features:", list(lasso_coefs[lasso_coefs == 0.0].index))
@@ -117,6 +139,7 @@ def fit_spend_models(subs):
 
 
 def export_priority_list(subs, ridge_model):
+    """Predict next-cycle revenue, compute revenue at risk, and export top 15 subscribers."""
     scores = pd.read_csv(SCORES_PATH)
     df = scores.merge(subs[["subscriber_id", "segment_name"] + SPEND_COLS], on="subscriber_id", how="left")
     df["predicted_next_recharge_inr"] = np.round(ridge_model.predict(df[SPEND_COLS]), 2)
@@ -131,15 +154,27 @@ def export_priority_list(subs, ridge_model):
     summary["revenue_at_risk_inr"] = summary.index.map(seg_risk).round(2)
     print("\n" + summary.reset_index().rename(columns={"segment_name": "segment"}).to_string(index=False))
 
-    cols = ["subscriber_id", "churn_probability", "predicted_next_recharge_inr", "revenue_at_risk_inr", "segment_name", "churned"]
+    cols = [
+        "subscriber_id",
+        "churn_probability",
+        "predicted_next_recharge_inr",
+        "revenue_at_risk_inr",
+        "segment_name",
+        "churned",
+    ]
     top15 = df.sort_values("revenue_at_risk_inr", ascending=False).head(15)[cols]
     top15.to_csv(PRIORITY_PATH, index=False)
-    print(f"top 15 retention priority customers -> data/{PRIORITY_PATH.name} (15 rows)")
+    print(f"top 15 retention priority customers -> outputs/{PRIORITY_PATH.name} (15 rows)")
     print(f"Total top-15 risk=INR {top15['revenue_at_risk_inr'].sum():,.2f}, actual churners={int(top15['churned'].sum())}/15")
 
 
-if __name__ == "__main__":
+def main():
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
     subscribers = pd.read_csv(CLEAN_SUBS)
     cluster_subscribers(subscribers)
     best_ridge = fit_spend_models(subscribers)
     export_priority_list(subscribers, best_ridge)
+
+
+if __name__ == "__main__":
+    main()

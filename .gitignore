@@ -1,9 +1,15 @@
+# Virtual environments
 venv/
 .venv/
+
+# Environment variables
 .env
+
+# Python cache
 __pycache__/
 *.py[cod]
 *$py.class
-data/
+
+# OS / Editor
 .DS_Store
 Thumbs.db
